@@ -1,0 +1,101 @@
+// machin-grep — a regex line matcher, written in machin (MFL). A small grep:
+// reads lines (a file or stdin), prints those matching a POSIX ERE pattern.
+// Built on machin's regex builtins and the flags.src parser (vendored).
+//
+//   machin-grep '[0-9]{3}-[0-9]{4}' phones.txt
+//   cat log | machin-grep -n -o 'ERROR|WARN'
+
+func usage_grep() {
+    println("machin-grep - regex (POSIX ERE) line matcher")
+    println("")
+    println("usage: machin-grep [flags] <pattern> [file]")
+    println("  -v, --invert   select non-matching lines")
+    println("  -c, --count    print only a count of matching lines")
+    println("  -o, --only     print only the matched part of each line")
+    println("  -n, --number   prefix each printed line with its line number")
+    println("  -h, --help     this help")
+    println("reads stdin when no file is given; exits 0 if any line matched, else 1")
+}
+
+func main() {
+    fs := new_flags("machin-grep")
+    fs = flag_bool(fs, "invert", "v", "select non-matching lines")
+    fs = flag_bool(fs, "count", "c", "print only a count of matching lines")
+    fs = flag_bool(fs, "only", "o", "print only the matched part")
+    fs = flag_bool(fs, "number", "n", "prefix each line with its line number")
+    fs = parse_flags(fs, args())
+    if flag_on(fs, "help") {
+        usage_grep()
+        return
+    }
+
+    rest := flag_args(fs)
+    if len(rest) < 1 {
+        usage_grep()
+        exit(2)
+    }
+    pattern := rest[0]
+
+    // collect input lines: from a file argument, or stdin
+    lines := []string{}
+    if len(rest) >= 2 {
+        parts := split(read_file(rest[1]), "\n")
+        np := len(parts)
+        j := 0
+        for j < np {
+            // drop the trailing empty element a final newline produces
+            if j == np - 1 {
+                if len(parts[j]) == 0 {
+                    j = j + 1
+                    continue
+                }
+            }
+            lines = append(lines, parts[j])
+            j = j + 1
+        }
+    }
+    if len(rest) < 2 {
+        for {
+            l := input()
+            if len(l) == 0 { break }
+            lines = append(lines, l)
+        }
+    }
+
+    invert := flag_on(fs, "invert")
+    only := flag_on(fs, "only")
+    number := flag_on(fs, "number")
+    count := flag_on(fs, "count")
+
+    n := len(lines)
+    matched := 0
+    i := 0
+    for i < n {
+        line := lines[i]
+        hit := regex_match(line, pattern)
+        if invert {
+            hit = hit == false
+        }
+        if hit {
+            matched = matched + 1
+            if count == false {
+                out := line
+                if only {
+                    if invert == false { out = regex_find(line, pattern) }
+                }
+                prefix := ""
+                if number { prefix = str(i + 1) + ":" }
+                println(prefix + out)
+            }
+        }
+        i = i + 1
+    }
+
+    if count {
+        println(str(matched))
+    }
+    if matched > 0 {
+        exit(0)
+    }
+    exit(1)
+}
