@@ -1,5 +1,8 @@
 # machin-grep
 
+
+Site: **https://javimosch.github.io/machin-grep/**
+
 A small **regex line matcher** (a pocket `grep`) written in **[machin](https://github.com/javimosch/machin)** (MFL). Reads lines from a file or stdin and prints those matching a **POSIX extended regex (ERE)**. Single native binary, links only libc.
 
 Part of [**awesome-machin**](https://github.com/javimosch/awesome-machin) — the machin ecosystem.
