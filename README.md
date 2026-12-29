@@ -61,7 +61,7 @@ Corpus: `bench/log50mb.txt` (50 MB, ~527k synthetic log lines; regenerate with `
 | `rg -c 'ERROR\|WARN'` | **15ms** | 1.0× |
 | `machin-grep -c 'ERROR\|WARN'` | 43ms | **~2.9× slower** |
 
-We did **not** beat ripgrep — Blood's claim stands unchallenged here. What we did get: a **20× speedup inside machin** for this workload, from 3.82s (naïve `regex_match` per line) to 43ms.
+We did **not** beat ripgrep — Blood's claim stands unchallenged here. What we did get: a **~90× speedup inside machin** for this workload, from 3.82s (naïve `regex_match` per line) to 43ms.
 
 How the time was won — each step verified identical output to rg:
 
