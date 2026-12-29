@@ -46,3 +46,36 @@ machin-grep/
 ├── build.sh      # encode flags.src + grep.src → compile to native
 └── README.md
 ```
+
+## Benchmark — honest numbers vs the Blood claim
+
+[Blood](https://blood-lang.org/) claims its regex-log-search program is **2.37× faster than ripgrep** on a 50 MB log. This repo is the clean-room machin entry in that race (issue [`machin-iid.1`](https://github.com/javimosch/machin) in the machin tracker): same workload, same incumbent, no Blood code.
+
+Corpus: `bench/log50mb.txt` (50 MB, ~527k synthetic log lines; regenerate with `python3 bench/gen-corpus.py`). Pattern: `ERROR|WARN` (78,489 matches). AMD 8-core laptop, rg 14, warm page cache.
+
+| program | `real` | vs rg |
+|---|---|---|
+| `rg -c 'ERROR\|WARN'` | **0.06s** | 1.0× |
+| `machin-grep -c 'ERROR\|WARN'` | 0.19s | **~3× slower** |
+
+We did **not** beat ripgrep — Blood's claim stands unchallenged here. What we did get: a **20× speedup inside machin** for this workload, from 3.82s (naïve `regex_match` per line) to 0.19s.
+
+How the time was won — each step verified identical output to rg:
+
+1. `mmap_file` + byte-range workers (one per core, capped at 16) instead of split lines — passing the line slice to goroutines deep-copies 50 MB per worker.
+2. `regcomp` once per worker via `extern` FFI instead of per-line compilation (the naïve version recompiles the pattern on every line — that's most of the original 3.8s).
+3. Literal prefilter: extract the longest literal run per top-level `|` branch; a line that contains none of them can't match, so `regexec` is skipped. Implemented with `memchr` + byte verify on raw mmap bytes — zero per-line allocation.
+4. Pure-literal alternations (like `ERROR|WARN`) skip `regexec` entirely — `memchr` IS the match.
+5. Line boundaries via `memchr('\n')`; matching lines are `memcpy`'d into one reusable NUL-terminated buffer per worker.
+
+Remaining gap vs rg: about 0.9s of CPU work vs rg's ~0.03s — the per-line `memchr` probes and machin's per-worker arena/spawn overhead. rg's real edge is its regex engine's inner SIMD literal searcher, which scans at memory bandwidth without a per-line function call.
+
+Reproduce:
+
+```bash
+./build.sh
+time ./machin-grep -c 'ERROR|WARN' bench/log50mb.txt
+time rg -c 'ERROR|WARN' bench/log50mb.txt
+diff <(./machin-grep 'ERROR|WARN' bench/log50mb.txt) \
+     <(rg 'ERROR|WARN' bench/log50mb.txt)   # empty — identical output
+```

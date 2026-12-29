@@ -1,9 +1,30 @@
 // machin-grep — a regex line matcher, written in machin (MFL). A small grep:
 // reads lines (a file or stdin), prints those matching a POSIX ERE pattern.
-// Built on machin's regex builtins and the flags.src parser (vendored).
 //
 //   machin-grep '[0-9]{3}-[0-9]{4}' phones.txt
 //   cat log | machin-grep -n -o 'ERROR|WARN'
+//
+// Performance: the pattern is compiled ONCE per worker through libc's regcomp
+// (via the C FFI) — the naive regex_match(line, pat) call would recompile the
+// pattern for every line. A FILE argument is memory-mapped (mmap_file) and
+// split into contiguous byte ranges scanned by one goroutine per core; a line
+// belongs to the worker whose range contains its first byte, so workers never
+// duplicate or skip. Matched lines travel back over a channel and the main
+// goroutine prints them in chunk order — output identical to serial grep.
+// Stdin input takes the serial path.
+
+extern "re" { header "regex.h" fn regcomp(ptr, string, i32) i32 fn regexec(ptr, ptr, i32, ptr, i32) i32 fn regfree(ptr) }
+extern "c" { header "unistd.h" fn sysconf(i32) i64 }
+extern "m" { header "string.h" fn memcpy(ptr, ptr, i64) ptr }
+extern "mc" { header "string.h" fn memchr(ptr, i32, i64) ptr }
+
+type Hit struct {
+    chunk  int
+    count  int
+    nlines int
+    idxs   []int
+    out    []string
+}
 
 func usage_grep() {
     println("machin-grep - regex (POSIX ERE) line matcher")
@@ -15,6 +36,219 @@ func usage_grep() {
     println("  -n, --number   prefix each printed line with its line number")
     println("  -h, --help     this help")
     println("reads stdin when no file is given; exits 0 if any line matched, else 1")
+}
+
+// literals extracts a prefilter: split the pattern on top-level `|` and take
+// each branch's longest literal run. A line can only match if it contains at
+// least one of those literals. Returns [] when any branch has no literal (or
+// is only anchors) — meaning no safe prefilter.
+func pushbest(lits, best) {
+    if len(best) >= 2 { return append(lits, best) }
+    // a branch with no usable literal: no prefilter is possible
+    return []string{}
+}
+
+func literals(pattern) (lits, pure) {
+    lits = []string{}
+    pure = true
+    branchlit := false
+    cur := ""
+    best := ""
+    depth := 0
+    class := false
+    esc := false
+    i := 0
+    n := len(pattern)
+    for i < n {
+        c := pattern[i:i+1]
+        if esc {
+            esc = false
+            pure = false
+            cur = "" // \x might not be literal — cut the run
+            i = i + 1
+            continue
+        }
+        if c == "\\" { esc = true; pure = false; i = i + 1; continue }
+        if class {
+            if c == "]" { class = false }
+            cur = ""
+            i = i + 1
+            continue
+        }
+        if c == "[" { class = true; pure = false; cur = ""; i = i + 1; continue }
+        if c == "(" { depth = depth + 1; pure = false; cur = ""; i = i + 1; continue }
+        if c == ")" { if depth > 0 { depth = depth - 1 }; pure = false; cur = ""; i = i + 1; continue }
+        if c == "|" && depth == 0 {
+            lits = pushbest(lits, best)
+            if len(lits) == 0 { return lits, false }
+            cur = ""
+            best = ""
+            i = i + 1
+            continue
+        }
+        if c == "." || c == "*" || c == "+" || c == "?" || c == "{" || c == "}" || c == "^" || c == "$" {
+            if len(cur) > len(best) { best = cur }
+            pure = false
+            cur = ""
+            i = i + 1
+            continue
+        }
+        cur = cur + c
+        i = i + 1
+    }
+    if len(cur) > len(best) { best = cur }
+    lits = pushbest(lits, best)
+    if len(lits) == 0 { pure = false }
+    return lits, pure
+}
+
+// memlit scans a raw line range for any of the precompiled literal needles:
+// memchr on the first byte, then a byte-wise verify.
+func memlit(p, n, litptrs, litlens) {
+    i := 0
+    for i < len(litptrs) {
+        lp := litptrs[i]
+        ll := litlens[i]
+        pos := 0
+        for pos + ll <= n {
+            hit := memchr(p + pos, peek_u8(lp, 0), n - pos)
+            if hit == 0 { break }
+            off := hit - p
+            j := 1
+            for j < ll {
+                if peek_u8(p + off, j) != peek_u8(lp, j) { break }
+                j = j + 1
+            }
+            if j == ll { return true }
+            pos = off + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func candidate(line, lits) {
+    if len(lits) == 0 { return true }
+    i := 0
+    for i < len(lits) {
+        if contains(line, lits[i]) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// scanbytes matches the lines that START in mmap bytes [lo,hi) and reports on
+// the channel. base is the mapped file pointer, sz its byte size.
+func scanbytes(base, sz, lo, hi, pattern, invert, only, collect, idx, results) {
+    re := alloc(1024)
+    if regcomp(re, pattern, 3) != 0 { // REG_EXTENDED|REG_NOSUB
+        results <- Hit{chunk: idx, count: -1, nlines: 0, idxs: []int{}, out: []string{}}
+        return
+    }
+    if lo > 0 {
+        // skip the line straddling the boundary — the previous chunk owns it
+        for lo < hi {
+            b := peek_u8(base, lo)
+            lo = lo + 1
+            if b == 10 { break }
+        }
+    }
+    lits, pure := literals(pattern)
+    litptrs := []int{}
+    litlens := []int{}
+    li := 0
+    for li < len(lits) {
+        lb := alloc(len(lits[li]) + 1)
+        poke_bytes(lb, 0, bytes(lits[li]))
+        litptrs = append(litptrs, lb)
+        litlens = append(litlens, len(lits[li]))
+        li = li + 1
+    }
+    // each candidate line is memcpy'd into this reusable NUL-terminated buffer;
+    // a longer-than-buffer line falls back to a copied string.
+    linecap := 262144
+    linebuf := alloc(linecap)
+    out := []string{}
+    idxs := []int{}
+    matched := 0
+    nlines := 0
+    s := lo
+    for s < hi && s < sz {
+        nl := memchr(base + s, 10, sz - s)
+        e := sz
+        if nl != 0 { e = nl - base }
+        ln := e - s
+        hit := false
+        if pure {
+            // every alternative is a whole literal: memmem IS the match
+            hit = memlit(base + s, ln, litptrs, litlens)
+        } else if ln < linecap {
+            if len(lits) == 0 || memlit(base + s, ln, litptrs, litlens) {
+                memcpy(linebuf, base + s, ln)
+                poke_u8(linebuf, ln, 0)
+                hit = regexec(re, linebuf, 0, 0, 0) == 0
+            }
+        } else {
+            line := bytes_str(ptr_bytes(base + s, ln))
+            if candidate(line, lits) {
+                poke_bytes(linebuf, 0, bytes(line))
+                poke_u8(linebuf, ln, 0)
+                hit = regexec(re, linebuf, 0, 0, 0) == 0
+            }
+        }
+        if invert {
+            hit = hit == false
+        }
+        if hit {
+            matched = matched + 1
+            if collect {
+                line := bytes_str(ptr_bytes(base + s, ln))
+                if only {
+                    if invert == false { line = regex_find(line, pattern) }
+                }
+                out = append(out, line)
+                idxs = append(idxs, nlines)
+            }
+        }
+        nlines = nlines + 1
+        s = e + 1
+    }
+    regfree(re)
+    results <- Hit{chunk: idx, count: matched, nlines: nlines, idxs: idxs, out: out}
+}
+
+// scanlines is the serial path used for stdin (and as the small-file path).
+func scanlines(lines, pattern, invert, only, number, count) (matched) {
+    re := alloc(1024)
+    regcomp(re, pattern, 3)
+    matched = 0
+    lits, pure := literals(pattern)
+    linebuf := alloc(262144)
+    n := len(lines)
+    i := 0
+    for i < n {
+        line := lines[i]
+        hit := false
+        if pure {
+            hit = candidate(line, lits)
+        } else if candidate(line, lits) {
+            poke_bytes(linebuf, 0, bytes(line))
+            poke_u8(linebuf, len(line), 0)
+            hit = regexec(re, linebuf, 0, 0, 0) == 0
+        }
+        if invert { hit = hit == false }
+        if hit {
+            matched = matched + 1
+            if count == false {
+                if only { if invert == false { line = regex_find(line, pattern) } }
+                if number { line = str(i + 1) + ":" + line }
+                println(line)
+            }
+        }
+        i = i + 1
+    }
+    regfree(re)
+    return
 }
 
 func main() {
@@ -36,59 +270,100 @@ func main() {
     }
     pattern := rest[0]
 
-    // collect input lines: from a file argument, or stdin
-    lines := []string{}
-    if len(rest) >= 2 {
-        parts := split(read_file(rest[1]), "\n")
-        np := len(parts)
-        j := 0
-        for j < np {
-            // drop the trailing empty element a final newline produces
-            if j == np - 1 {
-                if len(parts[j]) == 0 {
-                    j = j + 1
-                    continue
-                }
-            }
-            lines = append(lines, parts[j])
-            j = j + 1
-        }
+    // fail fast on a bad pattern (one throwaway compile)
+    probe := alloc(1024)
+    if regcomp(probe, pattern, 3) != 0 {
+        println("machin-grep: invalid regex")
+        exit(2)
     }
-    if len(rest) < 2 {
-        for {
-            l := input()
-            if len(l) == 0 { break }
-            lines = append(lines, l)
-        }
-    }
+    regfree(probe)
 
     invert := flag_on(fs, "invert")
     only := flag_on(fs, "only")
     number := flag_on(fs, "number")
     count := flag_on(fs, "count")
-
-    n := len(lines)
     matched := 0
-    i := 0
-    for i < n {
-        line := lines[i]
-        hit := regex_match(line, pattern)
-        if invert {
-            hit = hit == false
+
+    if len(rest) >= 2 {
+        // file input: mmap + one worker per core over byte ranges
+        p, sz := mmap_file(rest[1])
+        if p == 0 {
+            println("machin-grep: cannot read " + rest[1])
+            exit(2)
         }
-        if hit {
-            matched = matched + 1
-            if count == false {
-                out := line
-                if only {
-                    if invert == false { out = regex_find(line, pattern) }
-                }
-                prefix := ""
-                if number { prefix = str(i + 1) + ":" }
-                println(prefix + out)
+        w := int(sysconf(84)) // _SC_NPROCESSORS_ONLN
+        if w < 1 { w = 1 }
+        if w > 16 { w = 16 }
+        if sz < 1048576 { w = 1 } // small files stay serial
+        step := (sz + w - 1) / w
+        if w > 1 {
+            results := make(chan Hit)
+            k := 0
+            for k < w {
+                lo := k * step
+                hi := lo + step
+                if hi > sz { hi = sz }
+                if lo < hi { go scanbytes(p, sz, lo, hi, pattern, invert, only, count == false, k, results) }
+                k = k + 1
             }
+            hits := make([]Hit, w)
+            k = 0
+            for k < w {
+                h := <-results
+                hits[h.chunk] = h
+                if h.count > 0 { matched = matched + h.count }
+                k = k + 1
+            }
+            if count == false {
+                base := 1
+                k = 0
+                for k < w {
+                    h := hits[k]
+                    o := h.out
+                    m := len(o)
+                    i := 0
+                    for i < m {
+                        if number {
+                            println(str(base + h.idxs[i]) + ":" + o[i])
+                        } else {
+                            println(o[i])
+                        }
+                        i = i + 1
+                    }
+                    base = base + h.nlines
+                    k = k + 1
+                }
+            }
+            chan_free(results)
+        } else {
+            // small file: serial over the mapped bytes, worker 0 does it inline
+            results := make(chan Hit)
+            go scanbytes(p, sz, 0, sz, pattern, invert, only, count == false, 0, results)
+            h := <-results
+            if h.count > 0 { matched = h.count }
+            if count == false {
+                o := h.out
+                m := len(o)
+                i := 0
+                for i < m {
+                    if number {
+                        println(str(h.idxs[i] + 1) + ":" + o[i])
+                    } else {
+                        println(o[i])
+                    }
+                    i = i + 1
+                }
+            }
+            chan_free(results)
         }
-        i = i + 1
+    } else {
+        // stdin: read verbatim, split once, serial scan
+        lines := split(read_stdin(), "\n")
+        np := len(lines)
+        if np > 0 {
+            if len(lines[np - 1]) == 0 { lines = lines[:np - 1] }
+        }
+        matched = scanlines(lines, pattern, invert, only, number, count)
     }
 
     if count {
