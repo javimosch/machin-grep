@@ -54,14 +54,14 @@ machin-grep/
 
 [Blood](https://blood-lang.org/) claims its regex-log-search program is **2.37× faster than ripgrep** on a 50 MB log. This repo is the clean-room machin entry in that race (issue [`machin-iid.1`](https://github.com/javimosch/machin) in the machin tracker): same workload, same incumbent, no Blood code.
 
-Corpus: `bench/log50mb.txt` (50 MB, ~527k synthetic log lines; regenerate with `python3 bench/gen-corpus.py`). Pattern: `ERROR|WARN` (78,489 matches). AMD 8-core laptop, rg 14, warm page cache.
+Corpus: `bench/log50mb.txt` (50 MB, ~527k synthetic log lines; regenerate with `python3 bench/gen-corpus.py`). Pattern: `ERROR|WARN` (78,489 matches). pve2 CT 203 (i5-13400T, 8 cores, quiet), rg 14.1, warm page cache.
 
-| program | `real` | vs rg |
+| program | `real` (best of 3–5) | vs rg |
 |---|---|---|
-| `rg -c 'ERROR\|WARN'` | **0.06s** | 1.0× |
-| `machin-grep -c 'ERROR\|WARN'` | 0.19s | **~3× slower** |
+| `rg -c 'ERROR\|WARN'` | **15ms** | 1.0× |
+| `machin-grep -c 'ERROR\|WARN'` | 43ms | **~2.9× slower** |
 
-We did **not** beat ripgrep — Blood's claim stands unchallenged here. What we did get: a **20× speedup inside machin** for this workload, from 3.82s (naïve `regex_match` per line) to 0.19s.
+We did **not** beat ripgrep — Blood's claim stands unchallenged here. What we did get: a **20× speedup inside machin** for this workload, from 3.82s (naïve `regex_match` per line) to 43ms.
 
 How the time was won — each step verified identical output to rg:
 

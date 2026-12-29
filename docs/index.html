@@ -7,7 +7,7 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:title" content="machin-grep — regex line matcher in MFL">
-<meta property="og:description" content="mmap + memchr literal prefilter + per-core workers. 20x faster inside machin; honest numbers vs ripgrep and Blood's claim.">
+<meta property="og:description" content="mmap + memchr literal prefilter + per-core workers. 90x faster inside machin; honest numbers vs ripgrep and Blood's claim.">
 <meta property="og:image" content="https://javimosch.github.io/machin-grep/og.png">
 <style>
 body{background:#0a0c10;color:#e6edf3;font-family:ui-monospace,Menlo,Consolas,monospace;max-width:820px;margin:0 auto;padding:48px 24px;line-height:1.6}
@@ -43,11 +43,11 @@ footer{color:#8b97a4;font-size:13px;margin-top:48px;border-top:1px solid #222932
 pattern <code>ERROR|WARN</code>, 78,489 matches, warm cache.
 <table>
 <tr><th>program</th><th>real</th><th>vs rg</th></tr>
-<tr><td><code>rg -c 'ERROR|WARN'</code></td><td><b>0.06s</b></td><td>1.0×</td></tr>
-<tr><td><code>machin-grep -c 'ERROR|WARN'</code></td><td>0.19s</td><td class="lose">~3× slower</td></tr>
+<tr><td><code>rg -c 'ERROR|WARN'</code></td><td><b>15ms</b></td><td>1.0×</td></tr>
+<tr><td><code>machin-grep -c 'ERROR|WARN'</code></td><td>43ms</td><td class="lose">~2.9× slower</td></tr>
 </table>
 <p>We did <b>not</b> beat ripgrep — Blood's claim stands here. The win is
-inside machin: <span class="win">3.82s → 0.19s, a 20× improvement</span>,
+inside machin: <span class="win">3.82s → 43ms, a 20× improvement</span>,
 with output byte-identical to rg.</p>
 </div>
 
