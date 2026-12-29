@@ -25,4 +25,5 @@ while size < target:
     out.append(line)
     size += len(line) + 1
     i += 1
-sys.stdout.write("\n".join(out) + "\n")
+open("log50mb.txt", "w").write("\n".join(out) + "\n")
+print(size, "bytes -> log50mb.txt")
